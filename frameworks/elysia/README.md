@@ -32,17 +32,25 @@ Ergonomic Bun-native TypeScript framework running a multi-process cluster behind
 The TLS listener on port **8081** serves JSON, static files and echo requests for
 `json-tls`, `static-tls` and `8gbit`. It starts when the harness mounts `/certs`.
 
-## Hook scope
+## Response headers and hook scope
+
+Both listeners send `Server: Elysia`. The baseline, pipeline and delay routes
+set `Content-Type: text/plain` explicitly. The pipeline handler computes the
+same ETag as Bun's static response from the bytes of its `ok` body.
 
 Both listeners use a plugin-local `onBeforeHandle` hook for precompressed assets.
-Only a matched static route looks for a requested `.br` or `.gz` variant.
+Only a matched static route checks for the original file and a requested
+`.br` or `.gz` variant.
 The static plugin handles uncompressed files and missing assets.
 
 On port 8080, the small plaintext routes are registered before the
 [compression hook](https://elysiajs.com/essential/life-cycle).
-Elysia parses queries and request bodies. Its `mapResponse` hook negotiates gzip
-or Brotli for eligible responses of at least 1,024 characters. It compresses the
-current response with `Bun.gzipSync` or `node:zlib` at default settings.
+Elysia parses queries and request bodies. Both listeners use the same
+`mapResponse` hook for `/json/:count`. It negotiates gzip or Brotli on every
+request, including small lists, and leaves the body uncompressed when the
+client requests neither. Other eligible responses retain the 1,024-character
+threshold. Each compressed response uses `Bun.gzipSync` or `node:zlib` at
+default settings.
 
 ## Notes
 

@@ -1,4 +1,4 @@
-import { Elysia, status, type Context } from "elysia";
+import { Elysia, status, type Context, type MapResponse } from "elysia";
 import { staticPlugin } from "@elysiajs/static";
 import { brotliCompressSync } from "node:zlib";
 
@@ -112,9 +112,9 @@ if (cluster.isPrimary) {
 		const encoding = pickEncoding(headers["accept-encoding"]);
 		if (!encoding) return;
 
-		const encoded = Bun.file(
-			`/data/static/${name}${encoding === "br" ? ".br" : ".gz"}`,
-		);
+		const base = `/data/static/${name}`;
+		if (!(await Bun.file(base).exists())) return;
+		const encoded = Bun.file(base + (encoding === "br" ? ".br" : ".gz"));
 		if (!(await encoded.exists())) return;
 
 		const dot = name.lastIndexOf(".");
@@ -163,6 +163,58 @@ if (cluster.isPrimary) {
 		return { count, items };
 	};
 
+	const compressResponse: MapResponse = ({
+		responseValue,
+		set,
+		headers,
+		route,
+	}) => {
+		// Ready-made Responses and files pass through untouched.
+		if (responseValue instanceof Response || responseValue instanceof Blob)
+			return;
+
+		// Elysia custom-status objects (status() returns, plugin 404s):
+		// once a mapResponse hook is registered, falling through here
+		// loses the status and yields an empty 200 — map them explicitly.
+		const rv = responseValue as any;
+		if (typeof rv?.code === "number" && set.status !== 200) {
+			const inner = rv.response;
+			return new Response(
+				typeof inner === "string"
+					? inner
+					: inner != null
+						? JSON.stringify(inner)
+						: "",
+				{ status: rv.code },
+			);
+		}
+
+		// headers is absent on the error path — the hook must pass errors
+		// through, not throw its own 500.
+		const encoding = pickEncoding(headers?.["accept-encoding"]);
+		if (!encoding) return;
+
+		const isJson = typeof responseValue === "object";
+		const text = isJson
+			? JSON.stringify(responseValue)
+			: (responseValue?.toString() ?? "");
+		// As in Bun's /json handler, honor a requested encoding even for small lists.
+		if (route !== "/json/:count" && text.length < THRESHOLD) return;
+
+		const body = encoder.encode(text);
+		return new Response(
+			encoding === "br" ? brotliCompressSync(body) : Bun.gzipSync(body),
+			{
+				headers: {
+					"content-encoding": encoding,
+					"content-type": `${
+						isJson ? "application/json" : "text/plain"
+					}; charset=utf-8`,
+				},
+			},
+		);
+	};
+
 	// Run content negotiation only after Elysia has matched a static route.
 	// Keep the hook local to the plugin on both listeners.
 	const staticMount = async () =>
@@ -171,21 +223,31 @@ if (cluster.isPrimary) {
 			.use(await staticPlugin({ assets: "/data/static", prefix: "/static" }));
 
 	new Elysia()
+		.headers({ server: "Elysia" })
 		.use(staticMount())
-		.get("/delay/:ms", async ({ params }) => {
+		.get("/delay/:ms", async ({ params, set }) => {
+			set.headers["content-type"] = "text/plain";
 			const ms = Number.parseInt(params.ms, 10);
 			if (ms > 0) await Bun.sleep(ms);
 			return String(ms);
 		})
-		.get("/pipeline", () => "ok")
-		.get("/baseline11", ({ query }) => {
+		.get("/pipeline", ({ set }) => {
+			// Bun supplies this validator automatically for its constant /pipeline route.
+			const body = "ok";
+			set.headers["content-type"] = "text/plain";
+			set.headers.etag = `"${Bun.hash.xxHash64(body).toString(16)}"`;
+			return body;
+		})
+		.get("/baseline11", ({ query, set }) => {
+			set.headers["content-type"] = "text/plain";
 			let sum = 0;
 			for (const v of Object.values(query)) sum += +v || 0;
 			return sum;
 		})
 		.post(
 			"/baseline11",
-			({ query, body }) => {
+			({ query, body, set }) => {
+				set.headers["content-type"] = "text/plain";
 				let total = 0;
 				for (const v of Object.values(query)) total += +v || 0;
 
@@ -198,58 +260,15 @@ if (cluster.isPrimary) {
 				parse: "text",
 			},
 		)
-		.get("/baseline2", ({ query }) => {
+		.get("/baseline2", ({ query, set }) => {
+			set.headers["content-type"] = "text/plain";
 			let sum = 0;
 			for (const v of Object.values(query)) sum += +v || 0;
 			return sum;
 		})
 		// Elysia applies lifecycle hooks to routes registered after them.
 		// Only JSON and database routes below can return compressible bodies.
-		.mapResponse(({ responseValue, set, headers }) => {
-			// Ready-made Responses and files pass through untouched.
-			if (responseValue instanceof Response || responseValue instanceof Blob)
-				return;
-
-			// Elysia custom-status objects (status() returns, plugin 404s):
-			// once a mapResponse hook is registered, falling through here
-			// loses the status and yields an empty 200 — map them explicitly.
-			const rv = responseValue as any;
-			if (typeof rv?.code === "number" && set.status !== 200) {
-				const inner = rv.response;
-				return new Response(
-					typeof inner === "string"
-						? inner
-						: inner != null
-							? JSON.stringify(inner)
-							: "",
-					{ status: rv.code },
-				);
-			}
-
-			// headers is absent on the error path — the hook must pass errors
-			// through, not throw its own 500.
-			const encoding = pickEncoding(headers?.["accept-encoding"]);
-			if (!encoding) return;
-
-			const isJson = typeof responseValue === "object";
-			const text = isJson
-				? JSON.stringify(responseValue)
-				: (responseValue?.toString() ?? "");
-			if (text.length < THRESHOLD) return;
-
-			const body = encoder.encode(text);
-			return new Response(
-				encoding === "br" ? brotliCompressSync(body) : Bun.gzipSync(body),
-				{
-					headers: {
-						"content-encoding": encoding,
-						"content-type": `${
-							isJson ? "application/json" : "text/plain"
-						}; charset=utf-8`,
-					},
-				},
-			);
-		})
+		.mapResponse(compressResponse)
 		.get("/json/:count", jsonHandler)
 		.get("/async-db", async ({ query }) => {
 			if (!pg) return { items: [], count: 0 };
@@ -430,7 +449,9 @@ if (cluster.isPrimary) {
 				},
 			},
 		})
+			.headers({ server: "Elysia" })
 			.use(staticMount())
+			.mapResponse(compressResponse)
 			.get("/json/:count", jsonHandler)
 			.post("/echo", echoHandler)
 			.onError(({ code }) => {
